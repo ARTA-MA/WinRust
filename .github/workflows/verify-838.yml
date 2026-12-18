@@ -1,0 +1,58 @@
+name: WinRust issue 838 focus retention fix
+on:
+  push:
+    branches:
+      - dot-test/issue-838-fixed
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-baseline:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: fixture
+      - uses: actions/checkout@v4
+        with:
+          repository: Lemxy/WinRust
+          ref: 3c1c0cf6c5ce04593d9c49dffd942e960e158412
+          persist-credentials: false
+          path: upstream
+      - name: Run isolated real-picker smoke test
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          git apply ../fixture/.github/fixtures/winrust-838-focus-fix.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git apply --check ../fixture/.github/fixtures/winrust-838-baseline.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git apply ../fixture/.github/fixtures/winrust-838-baseline.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $report = Join-Path $env:RUNNER_TEMP 'native-838.log'
+          cargo test --locked -p topbar issue838_smoke::native_picker -- --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $report
+          exit $LASTEXITCODE
+      - name: Restore uninstrumented production sources
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          git apply -R ../fixture/.github/fixtures/winrust-838-baseline.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git diff --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build all (plugins, payload, installer)
+        shell: powershell
+        working-directory: upstream
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+      - name: Clippy and tests
+        shell: powershell
+        working-directory: upstream
+        run: powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+      - name: Retain diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-838
+          path: ${{ runner.temp }}/native-838.log
