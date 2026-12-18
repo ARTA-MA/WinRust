@@ -438,19 +438,9 @@ pub(super) fn winrust_home() -> std::path::PathBuf {
 }
 
 pub(super) fn winrust_version() -> String {
-    if let Ok(v) = std::fs::read_to_string(winrust_home().join("version.txt")) {
-        let v = v.trim();
-        if !v.is_empty() {
-            return v.to_string();
-        }
-    }
-    if let Some(v) = sys::string(HKEY_LOCAL_MACHINE, WINRUST_ARP, "DisplayVersion") {
-        let v = v.trim();
-        if !v.is_empty() {
-            return if v.starts_with('v') { v.to_string() } else { format!("v{v}") };
-        }
-    }
-    "-".into()
+    let recorded = std::fs::read_to_string(winrust_home().join("version.txt")).ok();
+    let registered = sys::string(HKEY_LOCAL_MACHINE, WINRUST_ARP, "DisplayVersion");
+    about_version::display(recorded.as_deref(), registered.as_deref())
 }
 
 pub(super) fn winrust_autoupdate_on() -> Option<bool> {

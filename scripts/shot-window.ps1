@@ -12,6 +12,7 @@ Add-Type 'using System; using System.Runtime.InteropServices; public static clas
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
 [void][Shot]::SetProcessDPIAware()
 $start = @{ FilePath = "target\debug\$Name.exe"; PassThru = $true }
@@ -21,6 +22,9 @@ try {
     for ($i = 0; $i -lt 50 -and -not $p.MainWindowHandle; $i++) { Start-Sleep -Milliseconds 100; $p.Refresh() }
     if (-not $p.MainWindowHandle) { throw "$Name showed no window (already running, or it exited)" }
     Start-Sleep -Milliseconds 800 # first paint and the data behind it
+    # Eight wheel notches down so the WinRust version row is on screen.
+    [void][Shot]::SendMessageW($p.MainWindowHandle, 0x020A, [IntPtr][long]4232052736, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 400
     $r = New-Object Shot+RECT
     [void][Shot]::GetWindowRect($p.MainWindowHandle, [ref]$r)
     $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)

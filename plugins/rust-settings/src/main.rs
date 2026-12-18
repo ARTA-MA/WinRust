@@ -31,6 +31,7 @@ mod wifi;
 mod wu;
 mod labels;
 mod rows;
+mod about_version;
 mod security;
 mod draw;
 mod input;
