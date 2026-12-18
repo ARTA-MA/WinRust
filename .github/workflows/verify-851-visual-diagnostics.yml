@@ -1,0 +1,44 @@
+name: Diagnose native Explorer visuals
+on:
+  push:
+    branches: [dot-test/round2-explorer-visual-diagnostics]
+permissions:
+  contents: read
+jobs:
+  explorer-visual:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build patched Explorer
+        shell: pwsh
+        run: |
+          git apply .dot-verification/winrust-851.patch
+          if ($LASTEXITCODE) { throw 'Fix patch did not apply' }
+          cargo build --locked -p rust-explorer
+      - name: Test large-icon views with and without grouping
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $failed = $false
+          foreach ($groupFlag in @('plain','grouped')) {
+            $extra = @()
+            if ($groupFlag -eq 'grouped') { $extra = @('-Grouped') }
+            $log = & powershell -NoProfile -STA -ExecutionPolicy Bypass -File .dot-verification/winrust-851-qa-posted.ps1 -Explorer target/debug/rust-explorer.exe @extra 2>&1
+            $exit = $LASTEXITCODE
+            $log | Write-Output
+            $log | Out-File -Encoding utf8 "winrust-851-$groupFlag.log"
+            if ($exit -ne 0) {
+              $failed = $true
+              $message = (($log | Out-String) -replace '[\r\n]+', ' ').Trim()
+              Write-Output "::error title=Explorer $groupFlag smoke::$message"
+            }
+          }
+          if ($failed) { throw 'One or more visual probes failed; see job annotations or attached diagnostic logs.' }
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer-visual-diagnostics
+          path: winrust-851-*.log
