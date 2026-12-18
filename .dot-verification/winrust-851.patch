@@ -1,0 +1,83 @@
+diff --git a/plugins/rust-explorer/src/listing.rs b/plugins/rust-explorer/src/listing.rs
+index 8b18dba..4c0e6e1 100644
+--- a/plugins/rust-explorer/src/listing.rs
++++ b/plugins/rust-explorer/src/listing.rs
+@@ -442,6 +442,9 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
+         if !NAV.load(Relaxed) { st.hist.visit(dir.clone()); }
+         (st.list, st.main_list, st.glist, st.tab, st.edit, st.active, st.rows.len())
+     });
++    // Showing or switching the list view can ask for the new rows' images synchronously.
++    // Advance the generation first, so those requests aren't left permanently pending.
++    reset_thumbs();
+     if !desk() {
+         unsafe {
+             if grouped_icons { ShowWindow(main_list, SW_HIDE); ShowWindow(glist, SW_SHOW); }
+@@ -457,7 +460,6 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
+     if !desk() { list_view(list, this_pc(&dir)); ui::place_edit(tab); }
+     tab_text(tab, active, &label(&dir), false);
+     ui::nav_dirty(); // the pane highlights where we are
+-    reset_thumbs();
+     if desk() {
+         put(list, LVM_DELETEALLITEMS, 0, 0);
+         desk::fill(list, n);
+@@ -527,3 +529,60 @@ pub(super) fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
+         (st.list, st.dir.clone(), sel)
+     })
+ }
++
++#[test]
++fn icon_view_keeps_thumbnail_requests_during_reload() {
++    // A native list can ask for an image during LVM_SETVIEW, before the next WM_PAINT.
++    thread_local! { static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
++    unsafe extern "system" fn parent(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
++        unsafe {
++            if m == WM_NOTIFY && (*(lp as *const NMHDR)).code == LVN_GETDISPINFOW { return on_notify(h, lp); }
++            DefWindowProcW(h, m, wp, lp)
++        }
++    }
++    unsafe extern "system" fn during_view_change(list: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
++        if m == LVM_SETVIEW && wp == LV_VIEW_ICON as usize {
++            let mut item = LVITEMW { mask: LVIF_IMAGE, ..Default::default() };
++            ASKED.set(put(list, LVM_GETITEMW, 0, &mut item as *mut _ as isize) != 0);
++        }
++        unsafe { DefSubclassProc(list, m, wp, lp) }
++    }
++
++    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++    let dir = env::temp_dir().join(format!("rx-reload-thumbs-{}-{nonce}", std::process::id()));
++    fs::create_dir(&dir).unwrap();
++    fs::write(dir.join("first.txt"), b"test").unwrap();
++    let (sender, requests) = std::sync::mpsc::channel();
++    assert!(TX.set(sender).is_ok());
++    let generation = unsafe {
++        let inst = GetModuleHandleW(ptr::null());
++        let cls = w("RustExplorerThumbReloadTest");
++        let wc = WNDCLASSW { lpfnWndProc: Some(parent), hInstance: inst, lpszClassName: cls.as_ptr(), ..std::mem::zeroed() };
++        assert_ne!(RegisterClassW(&wc), 0);
++        assert_ne!(InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES }), 0);
++        let h = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 800, 600, ptr::null_mut(), ptr::null_mut(), inst, ptr::null());
++        assert!(!h.is_null());
++        let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SHAREIMAGELISTS, 0, 0, 800, 500, h, ptr::null_mut(), inst, ptr::null());
++        assert!(!list.is_null());
++        let images = ImageList_Create(thumb(), thumb(), ILC_COLOR32, 1, 1);
++        assert_ne!(images, 0);
++        put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, images as isize);
++        col(list, 0, "Name", 400, false);
++        ST.with_borrow_mut(|st| { st.list = list; st.main_list = list; st.himl = images as isize; });
++        load(h, dir.clone());
++        assert_eq!(put(list, LVM_GETITEMCOUNT, 0, 0), 1);
++        assert_ne!(SetWindowSubclass(list, Some(during_view_change), 1, 0), 0);
++        ST.with_borrow_mut(|st| st.thumbs = true);
++        reload(h);
++        let generation = GEN.load(Relaxed);
++        DestroyWindow(h);
++        ImageList_Destroy(images);
++        UnregisterClassW(cls.as_ptr(), inst);
++        generation
++    };
++    fs::remove_dir_all(&dir).unwrap();
++    assert!(ASKED.get(), "the native icon lookup did not succeed during the view switch");
++    let (requested_in, row, file) = requests.try_recv().expect("the native list must queue the thumbnail while switching views");
++    assert_eq!((row, file), (0, dir.join("first.txt")));
++    assert_eq!(requested_in, generation, "the committed listing must not cancel its own thumbnail request");
++}

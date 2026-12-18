@@ -1,0 +1,100 @@
+diff --git a/plugins/photoview/Cargo.toml b/plugins/photoview/Cargo.toml
+index d22e152..ccfc7f3 100644
+--- a/plugins/photoview/Cargo.toml
++++ b/plugins/photoview/Cargo.toml
+@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
+ 
+ [dependencies]
+ winrust-common = { path = "../../common" }
+-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
++windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+ # COM only for the image decoder (WIC): JPEG/PNG/GIF/BMP/TIFF, WebP/HEIC/AVIF when the Windows codec is installed
+ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+ 
+diff --git a/plugins/photoview/src/frame.rs b/plugins/photoview/src/frame.rs
+new file mode 100644
+index 0000000..ac4e880
+--- /dev/null
++++ b/plugins/photoview/src/frame.rs
+@@ -0,0 +1,31 @@
++use windows_sys::Win32::{
++    Foundation::HWND,
++    Graphics::{Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE}, Gdi::{RedrawWindow, RDW_FRAME, RDW_INVALIDATE}},
++    UI::{Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON}, WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW}},
++};
++
++/// The viewer keeps a neutral canvas for photos; the native frame follows WinRust.
++pub(super) fn apply(hwnd: HWND) {
++    let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
++    let high_contrast = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, (&raw mut contrast).cast(), 0) } != 0
++        && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
++    let (dark, caption, text) = if high_contrast {
++        // Leave the caption and its buttons to Windows when a contrast theme is active.
++        (false, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT)
++    } else {
++        let p = winrust_common::style::pal();
++        (!winrust_common::style::style().light(), p.bg, p.text)
++    };
++    let set = |attr: i32, value: u32| unsafe { DwmSetWindowAttribute(hwnd, attr as u32, (&raw const value).cast(), size_of::<u32>() as u32) };
++    set(DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark));
++    // The immersive flag alone can keep a light caption when Windows uses Light.
++    // Older Windows without explicit caption colors retains its own native frame.
++    set(DWMWA_CAPTION_COLOR, caption);
++    set(DWMWA_TEXT_COLOR, text);
++}
++
++pub(super) fn refresh(hwnd: HWND) {
++    winrust_common::style::reload();
++    apply(hwnd);
++    unsafe { RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_FRAME | RDW_INVALIDATE) };
++}
+diff --git a/plugins/photoview/src/main.rs b/plugins/photoview/src/main.rs
+index 41d8c42..0414c70 100644
+--- a/plugins/photoview/src/main.rs
++++ b/plugins/photoview/src/main.rs
+@@ -6,6 +6,7 @@
+ // (no preloading of neighbours). Shown smaller than it is, the picture is scaled by WIC's high-quality filter, once per picture and size.
+ mod cache;
+ mod decode;
++mod frame;
+ use std::{
+     cell::RefCell,
+     path::{Path, PathBuf},
+@@ -188,6 +189,10 @@ fn delete_current(hwnd: HWND) {
+ 
+ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+     unsafe {
++        if msg == winrust_common::style::msg() {
++            frame::refresh(hwnd);
++            return 0;
++        }
+         let client = || {
+             let mut rc: RECT = std::mem::zeroed();
+             GetClientRect(hwnd, &mut rc);
+@@ -201,6 +206,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
+                 DragAcceptFiles(hwnd, 1);
+                 0
+             }
++            WM_THEMECHANGED | WM_SETTINGCHANGE => {
++                let result = DefWindowProcW(hwnd, msg, wp, lp);
++                frame::refresh(hwnd);
++                result
++            }
+             WM_PAINT => {
+                 paint(hwnd);
+                 0
+@@ -331,10 +341,10 @@ fn main() {
+         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
+         RegisterClassW(&wc);
+         let p = winrust_common::place::centered(1280, 800);
+-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+-        // the window is dark inside: the title bar too (DWMWA_USE_IMMERSIVE_DARK_MODE)
+-        let dark = 1i32;
+-        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4);
++        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
++        if hwnd.is_null() { return; }
++        frame::apply(hwnd);
++        ShowWindow(hwnd, SW_SHOW);
+         if let Some(p) = std::env::args_os().nth(1) {
+             open(hwnd, Path::new(&p));
+         }

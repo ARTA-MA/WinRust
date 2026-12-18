@@ -1,0 +1,77 @@
+name: Verify WinRust round 2 on Windows
+on:
+  push:
+    branches: [dot-test/round2-windows]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  explorer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Confirm baseline fails at thumbnail generation assertion
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          git apply .dot-verification/winrust-851-regression.patch
+          if ($LASTEXITCODE) { throw 'Baseline patch did not apply' }
+          $log = cargo test --locked -p rust-explorer listing::icon_view_keeps_thumbnail_requests_during_reload -- --exact --nocapture 2>&1
+          $exit = $LASTEXITCODE
+          $log | Write-Output
+          if ($exit -eq 0 -or ($log | Out-String) -notmatch 'the committed listing must not cancel its own thumbnail request') { throw 'No expected baseline failure' }
+          git restore -- plugins/rust-explorer/src/listing.rs
+      - name: Confirm same native test passes after fixing the race
+        shell: pwsh
+        run: |
+          git apply .dot-verification/winrust-851.patch
+          if ($LASTEXITCODE) { throw 'Fix patch did not apply' }
+          cargo test --locked -p rust-explorer listing::icon_view_keeps_thumbnail_requests_during_reload -- --exact --nocapture
+      - name: Exercise patched Explorer as a real executable
+        shell: pwsh
+        run: |
+          cargo build --locked -p rust-explorer
+          if ($LASTEXITCODE) { throw 'Explorer build failed' }
+          powershell -NoProfile -STA -ExecutionPolicy Bypass -File .dot-verification/winrust-851-visible.ps1 -Explorer target/debug/rust-explorer.exe
+          if ($LASTEXITCODE) { throw 'Explorer visual smoke did not pass' }
+          powershell -NoProfile -STA -ExecutionPolicy Bypass -File .dot-verification/winrust-851-ui.ps1 -Explorer target/debug/rust-explorer.exe -Grouped
+      - name: Build and lint/test
+        if: always()
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/build-all.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell -ExecutionPolicy Bypass -File scripts/check.ps1
+  photoview:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build baseline and patched viewer
+        shell: pwsh
+        run: |
+          cargo build --locked -p photoview
+          if ($LASTEXITCODE) { throw 'Baseline Photo Viewer did not build' }
+          Copy-Item target/debug/photoview.exe "$env:RUNNER_TEMP/photoview-baseline.exe"
+          git apply .dot-verification/winrust-891.patch
+          if ($LASTEXITCODE) { throw 'Photo Viewer patch did not apply' }
+          cargo build --locked -p photoview
+      - name: Measure both native themes and live switching
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File .dot-verification/winrust-891-native.ps1 -Baseline "$env:RUNNER_TEMP/photoview-baseline.exe" -Patched target/debug/photoview.exe -Artifacts .dot-photo-evidence
+      - name: Preserve native caption screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: photoview-caption-evidence
+          path: .dot-photo-evidence
+          include-hidden-files: true
+      - name: Build and lint/test
+        if: always()
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/build-all.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell -ExecutionPolicy Bypass -File scripts/check.ps1
