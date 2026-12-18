@@ -34,9 +34,9 @@ jobs:
         run: |
           cargo build --locked -p rust-explorer
           if ($LASTEXITCODE) { throw 'Explorer build failed' }
-          powershell -NoProfile -STA -ExecutionPolicy Bypass -File .dot-verification/winrust-851-visible.ps1 -Explorer target/debug/rust-explorer.exe
+          powershell -NoProfile -STA -ExecutionPolicy Bypass -File .dot-verification/winrust-851-qa-posted.ps1 -Explorer target/debug/rust-explorer.exe
           if ($LASTEXITCODE) { throw 'Explorer visual smoke did not pass' }
-          powershell -NoProfile -STA -ExecutionPolicy Bypass -File .dot-verification/winrust-851-ui.ps1 -Explorer target/debug/rust-explorer.exe -Grouped
+          powershell -NoProfile -STA -ExecutionPolicy Bypass -File .dot-verification/winrust-851-qa-posted.ps1 -Explorer target/debug/rust-explorer.exe -Grouped
       - name: Build and lint/test
         if: always()
         shell: powershell
