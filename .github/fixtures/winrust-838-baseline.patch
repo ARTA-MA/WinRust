@@ -1,0 +1,241 @@
+diff --git a/plugins/topbar/src/fly.rs b/plugins/topbar/src/fly.rs
+index b19e847a1db2837f9d0f9a340fd2cf4ec8312134..b4c9643ab8fbaeb0e6fb401f6deabf09751f8c81 100644
+--- a/plugins/topbar/src/fly.rs
++++ b/plugins/topbar/src/fly.rs
+@@ -2355,3 +2355,14 @@ mod tile_tests {
+         assert_eq!(tile_rows_for(9), 3);
+     }
+ }
++
++#[cfg(test)]
++pub(super) fn issue838_click_language_row(index: usize) -> (HWND, bool) {
++    let hw = FH.get();
++    // Require the real picker window to have taken activation, rather than silently testing a headless/inactive popup.
++    if hw.is_null() || (unsafe { GetForegroundWindow() }) != hw { return (hw, false); }
++    let Some((r, _)) = rects(Kind::Menu).into_iter().find(|&(_, a)| a == Act::Menu(index as u8)) else { return (hw, false); };
++    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
++    unsafe { SendMessageW(hw, WM_LBUTTONDOWN, 1, ((y << 16) | (x & 0xffff)) as LPARAM); }
++    (hw, true)
++}
+diff --git a/plugins/topbar/src/issue838_smoke.rs b/plugins/topbar/src/issue838_smoke.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..10e4164b420dcc62474f7fb58e6f33104b6d40fc
+--- /dev/null
++++ b/plugins/topbar/src/issue838_smoke.rs
+@@ -0,0 +1,192 @@
++// Diagnostic fixture for disposable Windows runners only. Does not start the shell replacement.
++use super::*;
++use std::io::Write;
++use std::process::{Child, Stdio};
++use std::time::{Duration, Instant};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{LoadKeyboardLayoutW, SetFocus};
++
++const IPC: &str = "WINRUST_838_IPC";
++const RESET_LAYOUT: u32 = WM_APP + 0x321;
++static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
++
++fn log(line: impl std::fmt::Display) {
++    if let Some(dir) = std::env::var_os(IPC) {
++        let path = PathBuf::from(dir).join("messages.log");
++        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++            let _ = writeln!(f, "{line}");
++        }
++    }
++}
++
++unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
++    if msg == WM_INPUTLANGCHANGEREQUEST || msg == WM_INPUTLANGCHANGE {
++        let fg = GetForegroundWindow();
++        let k = GetKeyboardLayout(0);
++        log(format_args!("Edit hwnd={hwnd:?} msg={msg:#x} foreground={fg:?} before={k:?} param={lp:#x}"));
++    }
++    let old: WNDPROC = std::mem::transmute(EDIT_PROC.load(Relaxed));
++    CallWindowProcW(old, hwnd, msg, wp, lp)
++}
++
++unsafe extern "system" fn target_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
++    match msg {
++        WM_SETFOCUS => {
++            let edit = GetDlgItem(hwnd, 1);
++            if !edit.is_null() { SetFocus(edit); }
++        }
++        WM_ACTIVATE | WM_INPUTLANGCHANGEREQUEST | WM_INPUTLANGCHANGE => {
++            let fg = GetForegroundWindow();
++            let k = GetKeyboardLayout(0);
++            log(format_args!("App hwnd={hwnd:?} msg={msg:#x} foreground={fg:?} before={k:?} param={lp:#x}"));
++        }
++        RESET_LAYOUT => {
++            ActivateKeyboardLayout(lp as HKL, 0);
++            return 0;
++        }
++        _ => {}
++    }
++    DefWindowProcW(hwnd, msg, wp, lp)
++}
++
++unsafe fn companion(dir: &std::path::Path) {
++    let hi = GetModuleHandleW(null());
++    let class = wide("winrust-838-test-input-target");
++    let mut wc: WNDCLASSW = zeroed();
++    wc.lpfnWndProc = Some(target_proc);
++    wc.hInstance = hi;
++    wc.lpszClassName = class.as_ptr();
++    assert_ne!(RegisterClassW(&wc), 0);
++    let app = CreateWindowExW(0, class.as_ptr(), wide("WinRust issue 838 edit target").as_ptr(), WS_OVERLAPPEDWINDOW,
++        20, 20, 400, 160, null_mut(), null_mut(), hi, null());
++    assert!(!app.is_null());
++    let edit = CreateWindowExW(0, wide("EDIT").as_ptr(), wide("Keyboard layout fixture").as_ptr(), WS_CHILD | WS_VISIBLE,
++        10, 10, 280, 36, app, 1usize as HMENU, hi, null());
++    assert!(!edit.is_null());
++    EDIT_PROC.store(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize), Relaxed);
++    assert_ne!(EDIT_PROC.load(Relaxed), 0);
++    ShowWindow(app, SW_SHOW);
++    SetForegroundWindow(app);
++    SetFocus(edit);
++    // Session-local loads only. The test is restricted to the disposable hosted Windows runner.
++    let original = GetKeyboardLayout(0);
++    pump_messages();
++    let mut ids = [null_mut(); 32];
++    let count = GetKeyboardLayoutList(ids.len() as i32, ids.as_mut_ptr()).clamp(0, ids.len() as i32) as usize;
++    if count < 2 && GetForegroundWindow() == app {
++        for klid in ["00000407", "0000040C"] {
++            let k = LoadKeyboardLayoutW(wide(klid).as_ptr(), 0);
++            log(format_args!("LoadKeyboardLayout({klid}) -> {k:?}"));
++        }
++        ActivateKeyboardLayout(original, 0);
++    }
++    pump_messages();
++    std::fs::write(dir.join("app.txt"), format!("{} {}", app as usize, edit as usize)).unwrap();
++    let mut msg: MSG = zeroed();
++    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
++        TranslateMessage(&msg);
++        DispatchMessageW(&msg);
++    }
++}
++
++struct KillOnDrop(Child);
++impl Drop for KillOnDrop {
++    fn drop(&mut self) {
++        let _ = self.0.kill();
++        let _ = self.0.wait();
++    }
++}
++
++struct Diagnostics(PathBuf);
++impl Drop for Diagnostics {
++    fn drop(&mut self) {
++        eprintln!("Messages received by edit fixture:\n{}", std::fs::read_to_string(self.0.join("messages.log")).unwrap_or_default());
++    }
++}
++
++fn pump_messages() {
++    unsafe {
++        let mut msg: MSG = zeroed();
++        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
++            TranslateMessage(&msg);
++            DispatchMessageW(&msg);
++        }
++    }
++}
++
++fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
++    let start = Instant::now();
++    loop {
++        pump_messages();
++        if let Some(t) = f() { return Some(t); }
++        if start.elapsed() >= Duration::from_secs(8) { return None; }
++        std::thread::sleep(Duration::from_millis(20));
++    }
++}
++
++#[test]
++#[ignore = "diagnostic fixture; run explicitly on a disposable windows-latest runner"]
++fn native_picker() {
++    assert_eq!(std::env::var("RUNNER_OS").as_deref(), Ok("Windows"), "this test requires an isolated disposable Windows runner");
++    if let Some(dir) = std::env::var_os(IPC) {
++        unsafe { companion(&PathBuf::from(dir)); }
++        return;
++    }
++    let dir = std::env::temp_dir().join(format!("winrust-838-{}", std::process::id()));
++    std::fs::create_dir(&dir).unwrap();
++    let _diagnostics = Diagnostics(dir.clone());
++    let mut _child = KillOnDrop(Command::new(std::env::current_exe().unwrap())
++        .args(["issue838_smoke::native_picker", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
++        .env(IPC, &dir)
++        .stdin(Stdio::null())
++        .spawn().unwrap());
++    let marker = wait_for(|| {
++        let line = std::fs::read_to_string(dir.join("app.txt")).ok()?;
++        let (app, edit) = line.split_once(' ')?;
++        Some((app.parse::<usize>().ok()? as HWND, edit.parse::<usize>().ok()? as HWND))
++    }).expect("fixture companion never created its windows");
++    unsafe {
++        let (app, edit) = marker;
++        let tid = GetWindowThreadProcessId(app, null_mut());
++        assert_ne!(tid, 0);
++        if GetForegroundWindow() != app { force_fg(app); }
++        assert!(wait_for(|| (GetForegroundWindow() == app).then_some(())).is_some(), "no foreground access to companion window on this runner");
++        let before = GetKeyboardLayout(tid);
++        let (installed, menu_before) = lang::layouts();
++        let index = installed.iter().rposition(|&k| k != before).expect("fixture requires at least two loaded layouts");
++        let want = installed[index];
++        assert_eq!(before, menu_before, "menu and companion must start at the same layout");
++        eprintln!("App={app:?} edit={edit:?} before={before:?} candidate={want:?} row={index} installed={installed:?}");
++        let hi = GetModuleHandleW(null());
++        let bar = CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(), WS_POPUP,
++            0, 0, GetSystemMetrics(SM_CXSCREEN), 48, null_mut(), null_mut(), hi, null());
++        assert!(!bar.is_null()); // hidden, never registered as an appbar
++        // Control for the issue's right-click path: an exact request while the edit app is still active.
++        lang::set_lang(bar, want);
++        let direct = wait_for(|| (GetKeyboardLayout(tid) == want).then_some(()));
++        assert!(direct.is_some(), "control request also failed: app/layout fixture cannot isolate the popup behavior");
++        SendMessageW(app, RESET_LAYOUT, 0, before as LPARAM);
++        assert!(wait_for(|| (GetKeyboardLayout(tid) == before).then_some(())).is_some(), "could not reset starting layout");
++
++        fly::init(hi);
++        // Same input-language menu and mouse message path, with no topbar main, installer, hook or taskbar changes.
++        lang::lang_menu(bar);
++        let (panel, delivered) = fly::issue838_click_language_row(index);
++        eprintln!("Picker hwnd={panel:?} mouse row dispatched={delivered} foreground after click={:?}", GetForegroundWindow());
++        assert!(delivered, "test could not locate the real language menu row");
++        // Pump the same WM_TIMER fade path as the real topbar. Do not force-close the
++        // popup: Windows must return focus naturally before we judge the final layout.
++        assert!(wait_for(|| (IsWindow(panel) == 0 && GetForegroundWindow() == app).then_some(())).is_some(),
++            "companion did not naturally regain foreground after the picker faded; foreground is {:?}", GetForegroundWindow());
++        let settled = Instant::now();
++        let initial_after_focus = GetKeyboardLayout(tid);
++        while settled.elapsed() < Duration::from_millis(350) {
++            pump_messages();
++            std::thread::sleep(Duration::from_millis(15));
++        }
++        let retained = GetKeyboardLayout(tid);
++        eprintln!("Picker dismissed normally; foreground={:?}, on return={initial_after_focus:?}, after 350ms={retained:?}, requested={want:?}", GetForegroundWindow());
++        assert_eq!(GetForegroundWindow(), app, "companion lost foreground during the retention interval");
++        DestroyWindow(bar);
++        assert_eq!(retained, want, "selected layout reverted or was not applied after foreground returned");
++    }
++}
+diff --git a/plugins/topbar/src/lang.rs b/plugins/topbar/src/lang.rs
+index ad78e163c7aaf9204e0be3a1c90ea0b4e3a17521..11664cca31cd8f7d782f0e6fbedc850bb9727169 100644
+--- a/plugins/topbar/src/lang.rs
++++ b/plugins/topbar/src/lang.rs
+@@ -221,6 +221,8 @@ pub(crate) unsafe fn set_lang(bar: HWND, next: HKL) {
+     let tid = GetWindowThreadProcessId(w, null_mut());
+     let cur = GetKeyboardLayout(tid);
+     let target = focused_window(tid, w);
++    #[cfg(test)]
++    eprintln!("layout request target={target:?} app={w:?} current={cur:?} requested={next:?} foreground={:?}", GetForegroundWindow());
+     PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, 0, next as isize);
+     LANG_TRY.set((tid, cur as usize, next as usize));
+     SetTimer(bar, 7, 250, None);
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index 024613397933fe491cdad3aecf15b8fc1893f2ac..c1ab47397a1fe4652fce86209073f4d5ac45b68c 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -1964,3 +1964,6 @@ mod announce_tests {
+         assert!(announce_due(62, 0));
+     }
+ }
++
++#[cfg(test)]
++mod issue838_smoke;
