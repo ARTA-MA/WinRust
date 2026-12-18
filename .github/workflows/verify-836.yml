@@ -1,0 +1,69 @@
+name: Verify WinRust 836 on Windows
+on:
+  push:
+    branches: [verify-836]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Reproduce and verify with the real Windows registry
+        shell: pwsh
+        run: |
+          $path = 'plugins/rust-settings/src/rows.rs'
+          $patched = Get-Content $path -Raw
+          $fixture = Join-Path $env:ProgramFiles 'WinRust'
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinRust'
+          if ((Test-Path $key) -or (Test-Path $fixture)) { throw 'WinRust fixture already exists; refusing to modify it' }
+          $test = @'
+          #[cfg(test)]
+          #[test]
+          fn winrust_836_native_fixture() {
+              assert_eq!(winrust_version(), "v0.8.5");
+          }
+          '@
+          try {
+            New-Item -ItemType Directory -Path $fixture | Out-Null
+            Set-Content -Path (Join-Path $fixture 'version.txt') -Value 'v0.8.4'
+            New-Item -Path $key | Out-Null
+            New-ItemProperty -Path $key -Name DisplayVersion -Value '0.8.5' -PropertyType String | Out-Null
+            $baseline = git show HEAD^:plugins/rust-settings/src/rows.rs | Out-String
+            if ($LASTEXITCODE) { throw 'Could not load baseline' }
+            ($baseline + [Environment]::NewLine + $test) | Set-Content $path -Encoding utf8
+            $global:PSNativeCommandUseErrorActionPreference = $false
+            cargo test --locked -p rust-settings winrust_836_native_fixture -- --nocapture > "$env:RUNNER_TEMP\baseline-836.txt" 2>&1
+            $baselineExit = $LASTEXITCODE
+            Get-Content "$env:RUNNER_TEMP\baseline-836.txt"
+            if ($baselineExit -ne 101 -or -not ((Get-Content "$env:RUNNER_TEMP\baseline-836.txt" -Raw) -match 'left:\s*"v0\.8\.4"') -or -not ((Get-Content "$env:RUNNER_TEMP\baseline-836.txt" -Raw) -match 'right:\s*"v0\.8\.5"')) { throw 'Expected to reproduce stale version on baseline' }
+            powershell -ExecutionPolicy Bypass -File scripts\shot-window.ps1 rust-settings "$env:RUNNER_TEMP\before-836.png" ms-settings:about
+            if ($LASTEXITCODE) { Write-Warning 'Baseline GUI capture unavailable' }
+            ($patched + [Environment]::NewLine + $test) | Set-Content $path -Encoding utf8
+            cargo test --locked -p rust-settings winrust_836_native_fixture -- --nocapture
+            if ($LASTEXITCODE) { throw 'Patched native regression failed' }
+            powershell -ExecutionPolicy Bypass -File scripts\shot-window.ps1 rust-settings "$env:RUNNER_TEMP\after-836.png" ms-settings:about
+            if ($LASTEXITCODE) { Write-Warning 'Patched GUI capture unavailable' }
+          } finally {
+            $patched | Set-Content $path -Encoding utf8 -NoNewline
+            Remove-Item -LiteralPath $key -Recurse -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $fixture -Recurse -ErrorAction SilentlyContinue
+          }
+      - name: Build all (plugins, payload, installer)
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+      - name: Clippy and tests
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: winrust-836-visual-verification
+          path: |
+            ${{ runner.temp }}\before-836.png
+            ${{ runner.temp }}\after-836.png
+            ${{ runner.temp }}\baseline-836.txt
