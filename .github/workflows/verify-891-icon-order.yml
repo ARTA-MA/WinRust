@@ -1,0 +1,41 @@
+name: Verify Photo Viewer icon and caption refresh on Windows
+on:
+  push:
+    branches: [dot-test/round2-photo-icon-order]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  photoview:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build baseline and patched viewer
+        shell: pwsh
+        run: |
+          cargo build --locked -p photoview
+          if ($LASTEXITCODE) { throw 'Baseline Photo Viewer did not build' }
+          Copy-Item target/debug/photoview.exe "$env:RUNNER_TEMP/photoview-baseline.exe"
+          git apply .dot-verification/winrust-891.patch
+          if ($LASTEXITCODE) { throw 'Photo Viewer patch did not apply' }
+          cargo build --locked -p photoview
+      - name: Measure both native themes and live switching
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File .dot-verification/winrust-891-native.ps1 -Baseline "$env:RUNNER_TEMP/photoview-baseline.exe" -Patched target/debug/photoview.exe -Artifacts .dot-photo-evidence
+      - name: Preserve native caption screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: photoview-caption-evidence
+          path: .dot-photo-evidence
+          include-hidden-files: true
+      - name: Build and lint/test
+        if: always()
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/build-all.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell -ExecutionPolicy Bypass -File scripts/check.ps1
