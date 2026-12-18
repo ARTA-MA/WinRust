@@ -1,0 +1,198 @@
+diff --git a/plugins/rust-settings/Cargo.toml b/plugins/rust-settings/Cargo.toml
+index 9b2f637..a5e00e5 100644
+--- a/plugins/rust-settings/Cargo.toml
++++ b/plugins/rust-settings/Cargo.toml
+@@ -7,8 +7,7 @@ license = "MIT OR Apache-2.0"
+ [dependencies]
+ winrust-common = { path = "../../common", features = ["audio"] }
+ windows-sys = { version = "0.61.2", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_NetworkManagement_Rras", "Win32_Networking_WinInet", "Win32_Security_ExtensibleAuthenticationProtocol", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Controls_Dialogs", "Win32_UI_ColorSystem", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+-# COM only for the volume (Core Audio), as photoview uses it for WIC
+-windows = { version = "0.62", features = ["Win32_Foundation", "Devices_Radios", "Foundation_Collections", "Win32_Networking_NetworkListManager", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_Media_KernelStreaming", "Win32_UI_Shell_PropertiesSystem", "Win32_Devices_FunctionDiscovery", "Win32_System_UpdateAgent", "Win32_System_Ole", "Devices_Bluetooth", "Devices_Enumeration", "Networking_Connectivity", "Networking_NetworkOperators", "Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
++windows = { version = "0.62", features = ["Win32_Foundation", "Devices_Radios", "Foundation_Collections", "Win32_Networking_NetworkListManager", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_Media_KernelStreaming", "Win32_UI_Shell_PropertiesSystem", "Win32_Devices_FunctionDiscovery", "Win32_System_UpdateAgent", "Win32_System_Ole", "Devices_Bluetooth", "Devices_Enumeration", "Networking_Connectivity", "Networking_NetworkOperators", "Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_TaskScheduler", "Win32_System_Variant"] }
+ 
+ 
+ [build-dependencies]
+diff --git a/plugins/rust-settings/src/input.rs b/plugins/rust-settings/src/input.rs
+index b819c74..41e3343 100644
+--- a/plugins/rust-settings/src/input.rs
++++ b/plugins/rust-settings/src/input.rs
+@@ -169,6 +169,7 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
+                 hotspot::refresh(ping);
+             }
+             BT_PAGE => bt::refresh(ping),
++            ABOUT_PAGE => update_schedule::refresh(),
+             2 => {
+                 if ext::TEMP_BYTES.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
+                     ext::measure_temp(ping);
+diff --git a/plugins/rust-settings/src/main.rs b/plugins/rust-settings/src/main.rs
+index 78c161c..26c4ec7 100644
+--- a/plugins/rust-settings/src/main.rs
++++ b/plugins/rust-settings/src/main.rs
+@@ -31,6 +31,7 @@ mod wifi;
+ mod wu;
+ mod labels;
+ mod rows;
++mod update_schedule;
+ mod security;
+ mod draw;
+ mod input;
+@@ -230,6 +231,7 @@ const APPS_PAGE: usize = 5;
+ const WU_PAGE: usize = 6;
+ const MENU_PAGE: usize = 8;
+ const SECURITY_PAGE: usize = 9;
++const ABOUT_PAGE: usize = 10;
+ 
+ thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
+ thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
+diff --git a/plugins/rust-settings/src/rows.rs b/plugins/rust-settings/src/rows.rs
+index c244298..63dc76c 100644
+--- a/plugins/rust-settings/src/rows.rs
++++ b/plugins/rust-settings/src/rows.rs
+@@ -421,6 +421,7 @@ pub(super) fn pages() -> Vec<Page> {
+                     head("WinRust"),
+                     Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), winrust_version()),
+                     Row::Switch(t!("Автообновление", "Auto-update", ja: "自動更新", pt: "Atualização automática", zh: "自动更新").into(), winrust_autoupdate_on, Op::WinRustAutoUpdate),
++                    Row::Cycle(t!("Задача обновления", "Update task", ja: "更新タスク", pt: "Tarefa de atualização", zh: "更新任务").into(), update_schedule::text, Op::Nop),
+                 ]);
+                 rows
+             },
+@@ -483,7 +484,7 @@ pub(super) fn set_winrust_autoupdate(on: bool) {
+                 CloseHandle(sei.hProcess);
+             }
+         }
+-        ping();
++        update_schedule::refresh();
+     });
+ }
+ 
+diff --git a/plugins/rust-settings/src/update_schedule.rs b/plugins/rust-settings/src/update_schedule.rs
+new file mode 100644
+index 0000000..1853628
+--- /dev/null
++++ b/plugins/rust-settings/src/update_schedule.rs
+@@ -0,0 +1,125 @@
++//! The registry switch is a preference; Task Scheduler can be disabled or missing independently.
++use std::sync::Mutex;
++use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, VARIANT_FALSE};
++use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
++use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
++use windows::Win32::System::Variant::VARIANT;
++use windows::core::{BSTR, HRESULT};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Status {
++    Checking,
++    Enabled,
++    Disabled,
++    Missing,
++    Unavailable,
++}
++
++static CACHED: Mutex<(u64, Status)> = Mutex::new((0, Status::Checking));
++
++pub(super) fn refresh() {
++    let request = {
++        let mut cached = CACHED.lock().unwrap();
++        cached.0 += 1;
++        cached.1 = Status::Checking;
++        cached.0
++    };
++    std::thread::spawn(move || {
++        let status = read_task("WinRust-update");
++        let mut cached = CACHED.lock().unwrap();
++        if cached.0 == request {
++            cached.1 = status;
++            drop(cached);
++            super::ping();
++        }
++    });
++}
++
++pub(super) fn text() -> String {
++    let status = CACHED.lock().unwrap().1;
++    match status {
++        Status::Checking => t!("Проверка…", "Checking…", ja: "確認中…", pt: "Verificando…", zh: "正在检查…"),
++        Status::Enabled => t!("Включена", "Enabled", ja: "有効", pt: "Ativada", zh: "已启用"),
++        Status::Disabled => t!("Выключена", "Disabled", ja: "無効", pt: "Desativada", zh: "已禁用"),
++        Status::Missing => t!("Не найдена", "Not found", ja: "見つかりません", pt: "Não encontrada", zh: "未找到"),
++        Status::Unavailable => t!("Не удалось проверить", "Couldn't check", ja: "確認できません", pt: "Não foi possível verificar", zh: "无法检查"),
++    }.into()
++}
++
++fn task_status(enabled: Result<bool, HRESULT>) -> Status {
++    match enabled {
++        Ok(true) => Status::Enabled,
++        Ok(false) => Status::Disabled,
++        Err(code) if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => Status::Missing,
++        Err(_) => Status::Unavailable,
++    }
++}
++
++fn read_task(name: &str) -> Status {
++    unsafe {
++        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
++            return Status::Unavailable;
++        }
++        let status = (|| -> windows::core::Result<Status> {
++            let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
++            let empty = VARIANT::default();
++            service.Connect(&empty, &empty, &empty, &empty)?;
++            let root = service.GetFolder(&BSTR::from("\\"))?;
++            Ok(task_status(root.GetTask(&BSTR::from(name))
++                .and_then(|task| task.Enabled())
++                .map(|enabled| enabled != VARIANT_FALSE)
++                .map_err(|error| error.code())))
++        })().unwrap_or(Status::Unavailable);
++        CoUninitialize();
++        status
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::process::Command;
++    use windows::Win32::Foundation::E_ACCESSDENIED;
++
++    #[test]
++    fn denied_is_not_missing() {
++        assert_eq!(task_status(Err(E_ACCESSDENIED)), Status::Unavailable);
++    }
++
++    fn scheduler(name: &str, action: &str) -> std::process::Output {
++        Command::new("powershell.exe")
++            .args(["-NoProfile", "-NonInteractive", "-Command", action])
++            .env("WINRUST_TEST_TASK", name)
++            .output()
++            .expect("run PowerShell's ScheduledTasks cmdlets")
++    }
++
++    struct RemoveTask(String);
++    impl Drop for RemoveTask {
++        fn drop(&mut self) {
++            let _ = scheduler(&self.0, "Unregister-ScheduledTask -TaskName $env:WINRUST_TEST_TASK -Confirm:$false");
++        }
++    }
++
++    #[test]
++    #[ignore = "registers a uniquely named disposable SYSTEM task; requires an elevated Windows test runner"]
++    fn reads_real_scheduler_task_state() {
++        let name = format!("WinRust-test-update-state-{}-{}", std::process::id(),
++            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
++        assert_eq!(read_task(&name), Status::Missing);
++        let cleanup = RemoveTask(name);
++        let change = |command| {
++            let output = scheduler(&cleanup.0, command);
++            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
++        };
++        // No trigger and no run request. The unrelated command only supplies the required action.
++        change("$ErrorActionPreference='Stop'; $action=New-ScheduledTaskAction -Execute $env:ComSpec -Argument '/d /c exit 0'; Register-ScheduledTask -TaskName $env:WINRUST_TEST_TASK -Action $action -User SYSTEM");
++        assert_eq!(read_task(&cleanup.0), Status::Enabled);
++        change("$ErrorActionPreference='Stop'; Disable-ScheduledTask -TaskName $env:WINRUST_TEST_TASK");
++        assert_eq!(read_task(&cleanup.0), Status::Disabled);
++        change("$ErrorActionPreference='Stop'; Enable-ScheduledTask -TaskName $env:WINRUST_TEST_TASK");
++        assert_eq!(read_task(&cleanup.0), Status::Enabled);
++        change("$ErrorActionPreference='Stop'; Unregister-ScheduledTask -TaskName $env:WINRUST_TEST_TASK -Confirm:$false");
++        assert_eq!(read_task(&cleanup.0), Status::Missing);
++    }
++}
